@@ -71,6 +71,29 @@ describe('office sim', () => {
     expect(after.characters.find((item) => item.sessionId === 'ses_beta')?.station).toBe('user');
   });
 
+  it('marks a goal failed when Claude throws instead of leaving it planning', async () => {
+    let calls = 0;
+    const office = Office.create({
+      backend: {
+        id: 'claude',
+        async startTask() {
+          calls += 1;
+          if (calls === 1) throw new Error('claude exited 1: model not logged in');
+          return { question: '이 목표를 이 범위로 진행할까요?', options: ['이대로 진행', '거절'] };
+        },
+        async continueTask() {
+          return { done: true, summary: '끝' };
+        },
+      },
+    });
+    const failed = await office.apply('goal-fail', 'goal.submit', { text: '실패하는 목표' });
+    expect(failed.events.some((event) => event.type === 'goal.upsert' && event.payload.status === 'failed')).toBe(true);
+    expect(failed.events.some((event) => event.type === 'feed.add' && event.payload.kind === 'error' && String(event.payload.text).includes('claude exited 1'))).toBe(true);
+    expect(office.snapshot.goals.some((goal) => goal.status === 'planning')).toBe(false);
+    await office.apply('goal-next', 'goal.submit', { text: '다음 목표' });
+    expect(office.snapshot.goals.find((goal) => goal.text === '다음 목표')?.status).toBe('active');
+  });
+
   it('blocks a refused answer without completing the goal', async () => {
     const office = Office.create({ backend: simBackend() });
     await office.apply('goal-1', 'goal.submit', { text: '위험한 정리' });

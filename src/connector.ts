@@ -41,6 +41,7 @@ export class Connector {
   readonly office: Office;
   readonly desktop: DesktopAdapter;
   private auth: ProfileAuth | undefined;
+  private polling = false;
 
   constructor(private opts: ConnectorOptions) {
     ensureDir(opts.profileDir);
@@ -77,19 +78,25 @@ export class Connector {
   }
 
   async pollOnce(): Promise<number> {
-    const auth = this.requireAuth();
-    const polled = await postJson<PollResponse>(
-      `${this.opts.relayUrl}/v1/connector/poll`,
-      { afterCommandSeq: auth.lastCommandSeq },
-      auth.connectorToken,
-      this.opts.fetchImpl,
-    );
-    let processed = 0;
-    for (const command of polled.commands) {
-      await this.consume(command);
-      processed += 1;
+    if (this.polling) return 0;
+    this.polling = true;
+    try {
+      const auth = this.requireAuth();
+      const polled = await postJson<PollResponse>(
+        `${this.opts.relayUrl}/v1/connector/poll`,
+        { afterCommandSeq: auth.lastCommandSeq },
+        auth.connectorToken,
+        this.opts.fetchImpl,
+      );
+      let processed = 0;
+      for (const command of polled.commands) {
+        await this.consume(command);
+        processed += 1;
+      }
+      return processed;
+    } finally {
+      this.polling = false;
     }
-    return processed;
   }
 
   /** Rewind the outbound cursor without clearing office state. Used to prove replay is idempotent. */

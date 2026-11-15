@@ -712,16 +712,46 @@ export class Office {
     const sessionKey = `${sessionId}:${taskId}`;
     const record = this.sessionRecord(sessionKey);
     const reference = this.library().referenceFor(text, taskId);
-    const started = await this.backend.startTask({
-      sessionId,
-      taskId,
-      goalId,
-      goalText: text,
-      sessionKey,
-      ...(record.claudeSessionId ? { claudeSessionId: record.claudeSessionId } : {}),
-      ...(reference.text ? { referenceContext: reference.text } : {}),
-      ...(this.file ? { workdir: sessionHome(path.dirname(this.file), sessionId) } : {}),
-    });
+    let started: Awaited<ReturnType<WorkerBackend['startTask']>>;
+    try {
+      started = await this.backend.startTask({
+        sessionId,
+        taskId,
+        goalId,
+        goalText: text,
+        sessionKey,
+        ...(record.claudeSessionId ? { claudeSessionId: record.claudeSessionId } : {}),
+        ...(reference.text ? { referenceContext: reference.text } : {}),
+        ...(this.file ? { workdir: sessionHome(path.dirname(this.file), sessionId) } : {}),
+      });
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : '작업을 시작하지 못했습니다.';
+      const message = `작업을 시작하지 못했습니다. ${detail}`.slice(0, 240);
+      goal.status = 'failed';
+      goal.updatedAt = now;
+      task.status = 'blocked';
+      task.summary = message;
+      task.updatedAt = now;
+      worker.state = 'error';
+      worker.station = 'home';
+      worker.activity = '시작하지 못했습니다';
+      delete worker.taskId;
+      lead.state = 'idle';
+      lead.station = 'home';
+      lead.activity = '집에서 쉬는 중';
+      this.state.phase = 'blocked';
+      return {
+        result: { goalId, taskId, failed: true },
+        events: this.withSeats([sessionId, DEFAULT_FOREMAN_SESSION], now, [
+          this.goalEvent(goal, now),
+          this.taskEvent(task, now),
+          this.characterEvent(worker, now),
+          this.characterEvent(lead, now),
+          this.feed(now, 'error', message, sessionId),
+          this.statusEvent(now),
+        ]),
+      };
+    }
     this.rememberSession(sessionKey, started.claudeSessionId);
 
     const events: DomainEvent[] = [

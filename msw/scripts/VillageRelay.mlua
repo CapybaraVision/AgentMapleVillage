@@ -37,6 +37,7 @@ script VillageRelay extends Component
 	property boolean Busy = false
 	property number Cursor = 0
 	property number CommandCounter = 0
+	property number StatusHoldUntil = 0
 	property string NoticeLines = ""
 	property boolean ShowDebug = false
 	property string ForemanStation = "home"
@@ -63,6 +64,7 @@ script VillageRelay extends Component
 		self.Busy = false
 		self.Cursor = 0
 		self.CommandCounter = 0
+		self.StatusHoldUntil = 0
 		self.NoticeLines = ""
 		self.CharactersBound = false
 		self.PollStartedAt = 0
@@ -206,6 +208,10 @@ script VillageRelay extends Component
 
 	@ExecSpace("Server")
 	method void Pair(string code)
+		if self.WorldToken ~= "" then
+			self:PushStatus("이미 연결되어 있습니다.")
+			return
+		end
 		if code == nil or code == "" then
 			self:PushStatus("페어링 코드를 입력하세요.")
 			return
@@ -255,8 +261,7 @@ script VillageRelay extends Component
 			self:PushStatus("목표를 입력하세요.")
 			return
 		end
-		self.CommandCounter = self.CommandCounter + 1
-		local commandId = "goal-" .. tostring(DateTime.UtcNow.Elapsed) .. "-" .. tostring(self.CommandCounter)
+		local commandId = self:NextCommandId("goal")
 		self:SendCommand(commandId, "goal.submit", { text = text, targetSessionId = self.WorkerSessionId })
 		self:PushStatus("목표를 전달했습니다.")
 	end
@@ -272,9 +277,14 @@ script VillageRelay extends Component
 			self:PushStatus("대기 중인 질문이 없습니다.")
 			return
 		end
-		self.CommandCounter = self.CommandCounter + 1
-		local commandId = "answer-" .. tostring(DateTime.UtcNow.Elapsed) .. "-" .. tostring(self.CommandCounter)
+		local commandId = self:NextCommandId("answer")
 		self:SendCommand(commandId, "decision.answer", { decisionId = self.OpenDecisionId, option = option })
+	end
+
+	@ExecSpace("ServerOnly")
+	method string NextCommandId(string prefix)
+		self.CommandCounter = math.floor(self.CommandCounter) + 1
+		return prefix .. "-" .. string.format("%d", math.floor(DateTime.UtcNow.Elapsed)) .. "-" .. string.format("%d", self.CommandCounter)
 	end
 
 	@ExecSpace("ServerOnly")
@@ -589,6 +599,7 @@ script VillageRelay extends Component
 		end
 		if view.feed ~= nil then
 			self:PaintNotice(view.feed)
+			self:ShowLatestError(view.feed)
 		end
 		if view.decisions ~= nil or view.feed ~= nil then
 			self:PaintBoard(view.feed, view.decisions)
@@ -650,7 +661,7 @@ script VillageRelay extends Component
 		local index = #feed
 		while index >= 1 and count < 4 do
 			local item = feed[index]
-			if item ~= nil and (item.kind == "goal" or item.kind == "decision" or item.kind == "system" or item.kind == "task" or item.kind == "change") and item.text ~= nil then
+			if item ~= nil and (item.kind == "goal" or item.kind == "decision" or item.kind == "system" or item.kind == "task" or item.kind == "change" or item.kind == "error") and item.text ~= nil then
 				local who = item.sessionId or "세션 없음"
 				lines = lines .. who .. " " .. tostring(item.text) .. "\n"
 				count = count + 1
@@ -669,7 +680,7 @@ script VillageRelay extends Component
 		if item == nil or item.text == nil then
 			return
 		end
-		if item.kind ~= "goal" and item.kind ~= "decision" and item.kind ~= "system" and item.kind ~= "task" and item.kind ~= "change" then
+		if item.kind ~= "goal" and item.kind ~= "decision" and item.kind ~= "system" and item.kind ~= "task" and item.kind ~= "change" and item.kind ~= "error" then
 			return
 		end
 		local who = item.sessionId or "세션 없음"
@@ -766,6 +777,8 @@ script VillageRelay extends Component
 			self:PushQuestion(event.payload.question)
 		elseif event.type == "goal.upsert" and event.payload ~= nil and event.payload.status == "done" then
 			self:PushResult("목표가 끝났습니다.")
+		elseif event.type == "goal.upsert" and event.payload ~= nil and event.payload.status == "failed" then
+			self:PushResult("목표가 거절되거나 막혔습니다.")
 		elseif event.type == "library.panel" and event.payload ~= nil then
 			self:PushLibrary(event.payload.text or "")
 			if event.payload.cards ~= nil then
@@ -780,6 +793,9 @@ script VillageRelay extends Component
 			self:NoteBook(event.payload)
 		elseif event.type == "feed.add" and event.payload ~= nil then
 			self:AppendNotice(event.payload)
+			if event.payload.kind == "error" and event.payload.text ~= nil then
+				self:ShowBoardError(tostring(event.payload.text))
+			end
 		elseif event.type == "task.upsert" and event.payload ~= nil and event.payload.id ~= nil and event.payload.status ~= nil then
 			local who = event.payload.assigneeSessionId or "세션 없음"
 			self:AppendNotice({ kind = "task", sessionId = who, text = "과제 " .. tostring(event.payload.id) .. " 상태 " .. tostring(event.payload.status) .. ". 변경 파일과 테스트 결과는 이 기록에 없습니다." })
@@ -939,7 +955,39 @@ script VillageRelay extends Component
 
 	@ExecSpace("ServerOnly")
 	method void PushStatus(string text)
+		local now = DateTime.UtcNow.Elapsed
+		local connection = false
+		if string.sub(text, 1, 9) == "연결됨" or string.sub(text, 1, 16) == "연결 확인" then
+			connection = true
+		end
+		if connection == true and self.StatusHoldUntil > now then
+			return
+		end
+		if text == "목표를 입력하세요." or text == "페어링 코드를 입력하세요." or text == "대기 중인 질문이 없습니다." or text == "이미 연결되어 있습니다." then
+			self.StatusHoldUntil = now + 5000
+		end
 		self:PushUi("status", text)
+	end
+
+	@ExecSpace("ServerOnly")
+	method void ShowLatestError(table feed)
+		local lastError = ""
+		for i = 1, #feed do
+			local item = feed[i]
+			if item ~= nil and item.kind == "error" and item.text ~= nil then
+				lastError = tostring(item.text)
+			end
+		end
+		if lastError ~= "" then
+			self:ShowBoardError(lastError)
+		end
+	end
+
+	@ExecSpace("ServerOnly")
+	method void ShowBoardError(string text)
+		self.StatusHoldUntil = DateTime.UtcNow.Elapsed + 5000
+		self:PushResult(text)
+		self:PushStatus(text)
 	end
 
 	@ExecSpace("ServerOnly")
@@ -991,8 +1039,7 @@ script VillageRelay extends Component
 
 	@ExecSpace("ServerOnly")
 	method void SendLibrary(string commandType, table payload)
-		self.CommandCounter = self.CommandCounter + 1
-		local commandId = "lib-" .. tostring(DateTime.UtcNow.Elapsed) .. "-" .. tostring(self.CommandCounter)
+		local commandId = self:NextCommandId("lib")
 		self:SendCommand(commandId, commandType, payload)
 	end
 
@@ -1040,22 +1087,19 @@ script VillageRelay extends Component
 
 	@ExecSpace("ServerOnly")
 	method void SubmitWorkspaceInspect(string sessionId)
-		self.CommandCounter = self.CommandCounter + 1
-		local commandId = "inspect-" .. tostring(DateTime.UtcNow.Elapsed) .. "-" .. tostring(self.CommandCounter)
+		local commandId = self:NextCommandId("inspect")
 		self:SendCommand(commandId, "workspace.inspect", { sessionId = sessionId })
 	end
 
 	@ExecSpace("ServerOnly")
 	method void SubmitMeetingInvite()
-		self.CommandCounter = self.CommandCounter + 1
-		local commandId = "mtg-" .. tostring(DateTime.UtcNow.Elapsed) .. "-" .. tostring(self.CommandCounter)
+		local commandId = self:NextCommandId("mtg")
 		self:SendCommand(commandId, "meeting.invite", { sessionIds = { self.ForemanSessionId, self.WorkerSessionId } })
 	end
 
 	@ExecSpace("ServerOnly")
 	method void SubmitMeetingClose(string meetingId, string commandType)
-		self.CommandCounter = self.CommandCounter + 1
-		local commandId = "mtg-" .. tostring(DateTime.UtcNow.Elapsed) .. "-" .. tostring(self.CommandCounter)
+		local commandId = self:NextCommandId("mtg")
 		self:SendCommand(commandId, commandType, { meetingId = meetingId })
 	end
 

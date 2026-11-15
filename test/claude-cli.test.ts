@@ -1,7 +1,7 @@
 import { EventEmitter } from 'node:events';
 import { Readable } from 'node:stream';
 import { describe, expect, it } from 'vitest';
-import { ClaudeCodeCliDriver, ClaudeDriverError, type SpawnLike } from '../src/claude-driver.js';
+import { ClaudeCodeCliDriver, ClaudeDriverError, claudeFailureText, type SpawnLike } from '../src/claude-driver.js';
 
 type SpawnOptionsShell = boolean | string | undefined;
 
@@ -114,5 +114,29 @@ describe('Claude Code CLI driver', () => {
     expect(calls[1]?.args[resumeAt! + 1]).toBe('sess_from_cli');
     expect(calls[1]?.args).toContain('-p');
     expect(calls[1]?.shell).toBe(false);
+  });
+
+  it('includes the exit code and stderr tail without credential lines', async () => {
+    const secret = 'super-secret-token';
+    const reason = 'model not logged in';
+    const noise = 'x'.repeat(3000);
+    const spawnImpl: SpawnLike = () => {
+      const child = new EventEmitter() as FakeChild & { stderr: Readable };
+      child.stdout = Readable.from(['']);
+      child.stderr = Readable.from([`token=${secret}\n${noise}\n${reason}\n`]);
+      child.stdout.on('end', () => {
+        child.emit('exit', 1);
+      });
+      return child as unknown as ReturnType<SpawnLike>;
+    };
+    const driver = new ClaudeCodeCliDriver({ enabled: true, spawnImpl });
+    await expect(
+      driver.runTurn({ intent: 'ask', sessionKey: 'ses_worker:task_1', prompt: 'hi', approve: async () => 'allow' }),
+    ).rejects.toThrow(/claude exited 1/);
+    const text = claudeFailureText(1, `token=${secret}\n${noise}\n${reason}`, '');
+    expect(text).toContain('claude exited 1');
+    expect(text).toContain(reason);
+    expect(text).not.toContain(secret);
+    expect(text.length).toBeLessThanOrEqual('claude exited 1: '.length + 2048);
   });
 });

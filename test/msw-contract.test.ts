@@ -168,5 +168,10 @@ describe('msw script contract', () => {
     expect(relay).toContain('@ExecSpace("Client")\n\tmethod void PushUi');
     expect(relay).toContain('@ExecSpace("Client")\n\tmethod void OpenAnswerPanel');
     expect(relay).toContain('@ExecSpace("ServerOnly")\n\tmethod void SendCommand');
+    expect(relay).toContain('item.kind == "error"');
+    expect(relay).toContain('string.format("%d"');
+    expect(relay).toContain('이미 연결되어 있습니다.');
+    expect(relay).toContain('StatusHoldUntil');
+    expect(relay).toContain('ShowBoardError');
   });
 });

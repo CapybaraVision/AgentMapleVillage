@@ -100,6 +100,54 @@ describe('connector integration', () => {
     expect(done.view.characters.find((item) => item.sessionId === DEFAULT_WORKER_SESSION)).toMatchObject({ station: 'home', state: 'done' });
   });
 
+  it('skips a poll that overlaps an in-flight command', async () => {
+    const clock = new ManualClock();
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'amv-lock-'));
+    const relay = await startRelay({ rootToken: 'root-token-for-tests-only', clock });
+    relays.push(relay);
+    let release: () => void = () => {};
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    let starts = 0;
+    const connector = new Connector({
+      relayUrl: relay.url,
+      profileDir: path.join(root, 'profile'),
+      rootToken: 'root-token-for-tests-only',
+      clock,
+      backend: {
+        id: 'sim',
+        async startTask() {
+          starts += 1;
+          await gate;
+          return { question: '이 목표를 이 범위로 진행할까요?', options: ['이대로 진행', '거절'] };
+        },
+        async continueTask() {
+          return { done: true, summary: '끝' };
+        },
+      },
+    });
+    const created = await connector.ensureVillage();
+    const paired = await postJson<{ worldToken: string }>(`${relay.url}/v1/pair`, { pairingCode: created.pairingCode! });
+    await postJson(`${relay.url}/v1/commands`, {
+      commandId: 'goal-once',
+      type: 'goal.submit',
+      issuedAt: clock.now(),
+      payload: { text: '한 번만 집기' },
+    }, paired.worldToken);
+    const first = connector.pollOnce();
+    for (let i = 0; i < 50 && starts === 0; i += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 10));
+    }
+    expect(starts).toBe(1);
+    expect(await connector.pollOnce()).toBe(0);
+    release();
+    expect(await first).toBe(1);
+    expect(starts).toBe(1);
+    expect(connector.office.snapshot.goals.filter((goal) => goal.status === 'planning')).toHaveLength(0);
+    expect(await connector.pollOnce()).toBe(0);
+  });
+
   it('runs the packaged sim demo without a model call', async () => {
     const report = await runSimDemo();
     expect(report.goalStatus).toBe('done');
